@@ -12,7 +12,7 @@
 set -uo pipefail
 . "$(dirname "$0")/platform.sh"
 WS=${1%/}
-conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces/settings.json
+conf=${HERDR_APP_HOME:-$(cd "$(dirname "$0")/../../.." && pwd -P)}/data/ticket-workspaces/settings.json
 shost=$(jq -r '.stash.host // empty' "$conf" 2>/dev/null)
 # Stash goes through the bkt CLI (its login and context; "stash.context" picks one), each call capped at 15 s.
 sctx=$(jq -r '.stash.context // empty' "$conf" 2>/dev/null)

@@ -1,6 +1,6 @@
-# wincred-read.ps1 <target> [<target> ...]: prints the secret of the first generic credential found in the
-# Windows Credential Manager (no newline). Exits 1 when none of the targets exists.
-param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Targets)
+# wincred-read.ps1 [-User] <target> [<target> ...]: prints the secret of the first generic credential found in the
+# Windows Credential Manager (no newline), or with -User its account name. Exits 1 when none of the targets exists.
+param([switch]$User, [Parameter(ValueFromRemainingArguments = $true)][string[]]$Targets)
 $ErrorActionPreference = 'Stop'
 
 Add-Type -Namespace WinCred -Name Native -MemberDefinition @'
@@ -23,6 +23,7 @@ foreach ($t in $Targets) {
   if (-not [WinCred.Native]::CredRead($t, 1, 0, [ref]$p)) { continue }   # 1 = CRED_TYPE_GENERIC
   try {
     $c = [Runtime.InteropServices.Marshal]::PtrToStructure($p, [type][WinCred.Native+CREDENTIAL])
+    if ($User) { if ($c.UserName) { [Console]::Out.Write($c.UserName); exit 0 } else { continue } }
     $n = [int]$c.CredentialBlobSize
     if ($n -le 0) { continue }
     $bytes = New-Object byte[] $n

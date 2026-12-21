@@ -10,7 +10,7 @@ key=$(printf '%s' "${1:-}" | tr a-z A-Z)
 [[ $key =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || { echo "usage: claude-ticket KEY [--refresh]" >&2; exit 2; }
 dir=~/.claude/tickets; file=$dir/$key.md; mkdir -p "$dir"
 tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.json"' EXIT
-conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces/settings.json
+conf=${HERDR_APP_HOME:-$(cd "$(dirname "$0")/../../.." && pwd -P)}/data/ticket-workspaces/settings.json
 site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null) user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
 [[ -n $site ]] || { echo "claude-ticket: no jira.site in $conf" >&2; exit 1; }
 if tok=$("$bin/jira-token" 2>/dev/null) &&

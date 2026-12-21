@@ -142,9 +142,13 @@ strict=$ov_strict
 if (( ${#want[@]} )) || [[ $strict == on ]]; then
   key=${name:-none}; $ov_mcp_set && key=launch-$$
   gen=${bin%/*}/.cache/mcp/$key.json; mkdir -p "${gen%/*}"
-  if jq -n --slurpfile w "${wmcp:-/dev/null}" --slurpfile p "${pmcp:-/dev/null}" \
+  winbash=""
+  if $on_windows; then winbash=$(jq -r '.bash // empty' "$conf" 2>/dev/null); winbash=${winbash:-$(cygpath -m /)/bin/bash.exe}; fi
+  if jq -n --arg winbash "$winbash" --slurpfile w "${wmcp:-/dev/null}" --slurpfile p "${pmcp:-/dev/null}" \
       '(($w[0].mcpServers // {}) + ($p[0].mcpServers // {})) as $all
-       | {mcpServers: ($ARGS.positional | map(select(. != "" and $all[.] != null)) | map({key: ., value: $all[.]}) | from_entries)}' \
+       | {mcpServers: ($ARGS.positional | map(select(. != "" and $all[.] != null)) | map({key: ., value: $all[.]}) | from_entries
+          # Windows has no sh on the PATH: a server started with sh or bash runs in the bash of Git (settings bash).
+          | if $winbash != "" then map_values(if .command == "sh" or .command == "bash" then .command = $winbash else . end) else . end)}' \
       --args -- ${want[@]+"${want[@]}"} > "$gen" 2>/dev/null; then
     missing=$(jq -rn --slurpfile g "$gen" '$ARGS.positional[] | select(. != "" and $g[0].mcpServers[.] == null)' --args -- ${want[@]+"${want[@]}"} | tr '\n' ' ')
     [[ -n $missing ]] && fail "MCP servers not found: $missing"
@@ -233,6 +237,10 @@ else
 fi
 [[ -n $me ]] && hc label "$me" "claude.session=$session" >/dev/null 2>&1
 export CLAUDE_SPACE_RUNNING=1
+# MCP servers find Herdr's scripts (ticket-workspaces' bin/secret) through it, on any machine.
+export HERDR_APP_HOME=$apphome
+# And the profile's workspace (its tools/, say), for MCP servers that live there.
+[[ -n $workspace ]] && export AGENT_WORKSPACE=$workspace
 claude "${args[@]}" "$@"
 rc=$?
 # Left on purpose (exit, Ctrl+D, /exit): nothing to resume. A kill skips this, so the label stays.

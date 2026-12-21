@@ -21,7 +21,7 @@
 set -uo pipefail
 . "$(dirname "$0")/platform.sh"
 bin=$(cd "$(dirname "$0")" && pwd -P)
-data=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces
+data=${HERDR_APP_HOME:-$(cd "$(dirname "$0")/../../.." && pwd -P)}/data/ticket-workspaces
 conf=$data/settings.json
 site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null) user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
 [[ -n $site && -n $user ]] || { echo "ticket-search: no jira.site / jira.user in $conf" >&2; echo '[]'; exit 1; }
