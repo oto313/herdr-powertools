@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# ticket-info KEY                    JSON card of Jira ticket KEY: {key, url, summary, status, category, type,
+#                                    priority, assignee, transitions: [{id, name, to}]}
+# ticket-info KEY --transition ID    moves KEY through transition ID, then prints the card again
+# Uses the Jira REST API with site and user from ~/.config/herdr-app/data/ticket-workspaces/settings.json "jira", token from jira-token.
+set -uo pipefail
+. "$(dirname "$0")/platform.sh"
+bin=$(cd "$(dirname "$0")" && pwd -P)
+key=$(printf '%s' "${1:-}" | tr a-z A-Z)
+[[ $key =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || { echo "usage: ticket-info KEY [--transition ID]" >&2; exit 2; }
+conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces/settings.json
+site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null) user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
+tok=$("$bin/jira-token") || exit 1
+api=https://$site/rest/api/2/issue/$key
+if [[ ${2:-} == --transition ]]; then
+  curl -sf --max-time 10 -u "$user:$tok" -X POST -H 'Content-Type: application/json' \
+    -d "{\"transition\":{\"id\":\"${3:-}\"}}" "$api/transitions" >/dev/null || { echo "ticket-info: transition failed" >&2; exit 1; }
+fi
+issue=$(curl -sf --max-time 10 -u "$user:$tok" "$api?fields=summary,status,issuetype,priority,assignee") || { echo "ticket-info: could not fetch $key" >&2; exit 1; }
+trans=$(curl -sf --max-time 10 -u "$user:$tok" "$api/transitions" || echo '{"transitions":[]}')
+jq -n --argjson i "$issue" --argjson t "$trans" --arg site "$site" --arg key "$key" '
+  $i.fields as $f | {key: $key, url: "https://\($site)/browse/\($key)", summary: $f.summary,
+   status: $f.status.name, category: $f.status.statusCategory.key, type: $f.issuetype.name,
+   priority: $f.priority.name, assignee: $f.assignee.displayName,
+   transitions: [$t.transitions[] | {id, name, to: .to.name}]}'

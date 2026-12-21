@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# ticket-prs <workspace>
+#   Prints JSON: one entry per repo of the ticket workspace (<workspace>/repositories/*) whose branch has work
+#   (commits beyond origin/HEAD, or pushed), with its pull request and CI state:
+#   [{repo, dir, branch, host: "github"|"stash"|"other", ahead, pushed, web, error?,
+#     pr: null | {number, title, url, base, state: OPEN|MERGED|CLOSED|DECLINED, draft, review: APPROVED|CHANGES|PENDING|null,
+#                 conflict: bool, ci: "success"|"failure"|"pending"|"none", failing: [{name, url, run?}],
+#                 comments: unresolved review threads whose last comment is someone else's (open PRs only, no svc_ bots;
+#                           on Stash a thread I started counts only when a person, not a bot, has the last word)}}]
+#   GitHub through `gh`; Stash through the `bkt` CLI (`bkt api`, its own login; ~/.config/herdr-app/data/ticket-workspaces/settings.json "stash":
+#   {host, context?}).
+set -uo pipefail
+. "$(dirname "$0")/platform.sh"
+WS=${1%/}
+conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces/settings.json
+shost=$(jq -r '.stash.host // empty' "$conf" 2>/dev/null)
+# Stash goes through the bkt CLI (its login and context; "stash.context" picks one), each call capped at 15 s.
+sctx=$(jq -r '.stash.context // empty' "$conf" 2>/dev/null)
+# Stash accounts that answer like bots (besides svc_*), e.g. the CI reviewer acknowledging a /review command.
+sbots=$(jq -c '.stash.bots // []' "$conf" 2>/dev/null || echo '[]')
+bktapi() { timeout 15 bkt api ${sctx:+-c "$sctx"} "$@" 2>&1; }
+# Who "I" am on each host, so threads I started myself don't count as review comments to address.
+me_gh=$(gh api user -q .login 2>/dev/null || true)
+me_bkt=$(timeout 10 bkt auth status 2>/dev/null | tr -d '\r' | awk '/user:/ {print $2; exit}' || true)
+
+one() { # <repo dir> → one JSON object, or nothing when the branch has no work
+  local dir=$1 name=${1##*/} branch url ahead pushed host="other" slug="" proj="" rname="" web=""
+  branch=$(git -C "$dir" branch --show-current 2>/dev/null) || return
+  [[ -z $branch ]] && return
+  url=$(git -C "$dir" remote get-url origin 2>/dev/null)
+  ahead=$(git -C "$dir" rev-list --count origin/HEAD..HEAD 2>/dev/null || echo 0)
+  pushed=false; git -C "$dir" show-ref -q --verify "refs/remotes/origin/$branch" && pushed=true
+  [[ $ahead == 0 && $pushed == false ]] && return
+  if [[ $url =~ github[^:/]*[:/]([^/]+)/([^/]+)$ ]]; then
+    host=github slug="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}" web="https://github.com/$slug"
+  elif [[ -n $shost && $url == *"$shost"* && $url =~ /([^/]+)/([^/]+)$ ]]; then
+    host=stash proj=$(tr a-z A-Z <<<"${BASH_REMATCH[1]}") rname=${BASH_REMATCH[2]%.git}
+    web="https://$shost/projects/$proj/repos/$rname"
+  fi
+  local base; base=$(jq -n --arg repo "$name" --arg dir "$dir" --arg branch "$branch" --arg host "$host" \
+    --arg web "$web" --argjson ahead "${ahead:-0}" --argjson pushed $pushed \
+    '{repo:$repo, dir:$dir, branch:$branch, host:$host, ahead:$ahead, pushed:$pushed, web:$web, pr:null}')
+  case $host in
+  github)
+    local out
+    if ! out=$(gh pr list --repo "$slug" --head "$branch" --state all --limit 1 \
+         --json number,title,url,state,isDraft,reviewDecision,mergeable,statusCheckRollup,baseRefName 2>&1); then
+      jq --arg e "${out:0:200}" '. + {error:$e}' <<<"$base"; return
+    fi
+    local res; res=$(jq --argjson prs "$out" '. + {pr: ($prs[0] // null | if . == null then null else
+      ([.statusCheckRollup[]? | {name: (.name // .context), url: (.detailsUrl // .targetUrl),
+         s: (if .status and .status != "COMPLETED" then "pending"
+             elif (.conclusion // .state) as $c | ["SUCCESS","NEUTRAL","SKIPPED"] | index($c) then "success"
+             elif (.state // "") == "PENDING" or (.state // "") == "EXPECTED" then "pending"
+             else "failure" end)}]) as $c |
+      {number, title, url, state, draft: .isDraft, base: .baseRefName,
+       review: ({"APPROVED":"APPROVED","CHANGES_REQUESTED":"CHANGES","REVIEW_REQUIRED":"PENDING"}[.reviewDecision // ""] // null),
+       conflict: (.mergeable == "CONFLICTING"),
+       ci: (if ($c|length) == 0 then "none" elif any($c[]; .s == "failure") then "failure"
+            elif any($c[]; .s == "pending") then "pending" else "success" end),
+       failing: [$c[] | select(.s == "failure") | {name, url,
+                 run: ((.url // "") | capture("/actions/runs/(?<r>[0-9]+)").r // null)}]}
+      end)}' <<<"$base")
+    local n; n=$(jq -r 'if .pr.state == "OPEN" then .pr.number else empty end' <<<"$res")
+    if [[ -n $n ]]; then
+      local threads; threads=$(gh api graphql -F o="${slug%%/*}" -F r="${slug#*/}" -F n="$n" -f query='
+        query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){
+          reviewThreads(first:100){nodes{isResolved comments(last:1){nodes{author{login}}}}}}}}' 2>/dev/null || echo null)
+      res=$(jq --argjson t "$threads" --arg me "$me_gh" '.pr.comments = ([$t.data.repository.pullRequest.reviewThreads.nodes[]?
+        | select((.isResolved | not) and .comments.nodes[-1].author.login != $me)] | length)' <<<"$res")
+    fi
+    echo "$res" ;;
+  stash)
+    command -v bkt >/dev/null || { jq '. + {error:"bkt not installed"}' <<<"$base"; return; }
+    local api="/rest/api/1.0/projects/$proj/repos/$rname" prs sha builds
+    if ! prs=$(bktapi "$api/pull-requests" -P "at=refs/heads/$branch" -P state=ALL -P direction=OUTGOING -P limit=1) \
+       || ! jq -e .values >/dev/null 2>&1 <<<"$prs"; then
+      jq --arg e "Stash unreachable (VPN?): ${prs:0:120}" '. + {error:$e}' <<<"$base"; return
+    fi
+    sha=$(jq -r '.values[0].fromRef.latestCommit // empty' <<<"$prs")
+    [[ -z $sha && $pushed == true ]] && sha=$(git -C "$dir" rev-parse "origin/$branch" 2>/dev/null)
+    builds='{"values":[]}'
+    [[ -n $sha ]] && builds=$(bktapi "/rest/build-status/1.0/commits/$sha")
+    jq -e .values >/dev/null 2>&1 <<<"$builds" || builds='{"values":[]}'
+    local acts='{"values":[]}' id; id=$(jq -r '.values[0] | select(.state == "OPEN") | .id // empty' <<<"$prs")
+    [[ -n $id ]] && acts=$(bktapi "$api/pull-requests/$id/activities" -P limit=500)
+    jq -e .values >/dev/null 2>&1 <<<"$acts" || acts='{"values":[]}'
+    jq --argjson prs "$prs" --argjson b "$builds" --argjson a "$acts" --arg me "$me_bkt" --argjson bots "${sbots:-[]}" '
+      def bot: startswith("svc_") or (. as $n | $bots | index($n) != null);
+      ([$b.values[]? | {name: (.name // .key), url, s: ({"SUCCESSFUL":"success","FAILED":"failure"}[.state] // "pending")}]) as $c |
+      ($c | if length == 0 then "none" elif any(.[]; .s == "failure") then "failure"
+            elif any(.[]; .s == "pending") then "pending" else "success" end) as $ci |
+      . + {ci: $ci, pr: ($prs.values[0] // null | if . == null then null else
+        {number: .id, title, url: .links.self[0].href, state, draft: (.draft // false), base: .toRef.displayId,
+         review: ([.reviewers[]?.status] | if index("NEEDS_WORK") then "CHANGES" elif index("APPROVED") then "APPROVED"
+                  elif length > 0 then "PENDING" else null end),
+         conflict: (.properties.mergeResult.outcome == "CONFLICTED"),
+         ci: $ci, failing: [$c[] | select(.s == "failure") | {name, url, run: null}],
+         comments: ([$a.values[] | select(.action == "COMMENTED") | .comment] as $all
+           | ([$all[] | .. | objects | .comments? // empty | .[].id]) as $replies
+           | [$all[] | select(.id as $i | $replies | index($i) | not)
+                     | select(.state == "OPEN" and (.threadResolved | not) and (.author.name | startswith("svc_") | not))
+                     | ([.. | objects | select(has("createdDate") and has("author"))] | sort_by(.createdDate) | last.author.name) as $last
+                     | select($last != $me and (.author.name != $me or ($last | bot | not)))]
+           | unique_by(.id) | length)} end)}' <<<"$base" ;;
+  *) echo "$base" ;;
+  esac
+}
+
+export -f one bktapi; export shost sctx sbots me_gh me_bkt
+ls -d "$WS"/repositories/*/ 2>/dev/null | sed 's:/$::' \
+  | xargs -P 8 -I{} bash -c 'one "$1"' _ {} | jq -s 'sort_by(.repo)'

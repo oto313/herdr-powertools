@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Ticket workspaces",
+  "palette": [
+    { "title": "Remove ticket workspace", "command": "ticket-workspaces.teardown", "words": "teardown worktree delete close ticket" },
+    { "title": "Quick actions: open a repo…", "command": "ticket-workspaces.quick-actions", "words": "repo finder explorer terminal vscode code open folder" }
+  ]
+}

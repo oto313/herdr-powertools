@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# jira-token: prints the Jira API token for "jira.user" / "jira.keychainService" in the mod's settings.json.
+# Looks in: $JIRA_API_TOKEN, the Windows Credential Manager (a generic credential named <keychainService>,
+# https://<site>/ or <site>), the macOS Keychain (security), the Linux Secret Service (secret-tool, attributes
+# service=<keychainService> account=<user>). Exits 1 with a hint when none has it.
+set -uo pipefail
+. "$(dirname "$0")/platform.sh"
+conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces/settings.json
+user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
+service=$(jq -r '.jira.keychainService // "jira-api-token"' "$conf" 2>/dev/null)
+[[ -n ${JIRA_API_TOKEN:-} ]] && { printf '%s\n' "$JIRA_API_TOKEN"; exit 0; }
+if $on_windows; then
+  # The Credential Manager's generic credentials: <keychainService>, else the site's address (the name Windows'
+  # "Add a generic credential" and Git's credential helper give it), else the bare site.
+  site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null)
+  ps1=$(cygpath -w "$(dirname "$0")/wincred-read.ps1")
+  tok=$(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$ps1" \
+          "$service" ${site:+"https://$site/" "https://$site" "$site"} 2>/dev/null | tr -d '\r\n') &&
+    [[ -n $tok ]] && { printf '%s\n' "$tok"; exit 0; }
+elif command -v security >/dev/null; then
+  security find-generic-password -a "$user" -s "$service" -w 2>/dev/null && exit 0
+elif command -v secret-tool >/dev/null; then
+  tok=$(secret-tool lookup service "$service" account "$user" 2>/dev/null) && [[ -n $tok ]] && { printf '%s\n' "$tok"; exit 0; }
+fi
+if $on_windows; then
+  echo "jira-token: no Jira token for $user: set JIRA_API_TOKEN, or store it in the Credential Manager: cmdkey /generic:$service /user:$user /pass" >&2
+else
+  echo "jira-token: no Jira token for $user: set JIRA_API_TOKEN, or store it as \"$service\" in the macOS Keychain or with secret-tool" >&2
+fi
+exit 1

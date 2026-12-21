@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# claude-ticket KEY [--refresh]
+# Prints the path of a fresh markdown snapshot of Jira ticket KEY (~/.claude/tickets/KEY.md).
+# Fetches with the Jira REST API (site and user from ~/.config/herdr-app/data/ticket-workspaces/settings.json "jira", token from jira-token); if that
+# fails, through Claude's Atlassian MCP; if both fail, the last snapshot is used.
+set -uo pipefail
+. "$(dirname "$0")/platform.sh"
+bin=$(cd "$(dirname "$0")" && pwd -P)
+key=$(printf '%s' "${1:-}" | tr a-z A-Z)
+[[ $key =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || { echo "usage: claude-ticket KEY [--refresh]" >&2; exit 2; }
+dir=~/.claude/tickets; file=$dir/$key.md; mkdir -p "$dir"
+tmp=$(mktemp); trap 'rm -f "$tmp" "$tmp.json"' EXIT
+conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces/settings.json
+site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null) user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
+[[ -n $site ]] || { echo "claude-ticket: no jira.site in $conf" >&2; exit 1; }
+if tok=$("$bin/jira-token" 2>/dev/null) &&
+   curl -sf --max-time 10 -u "$user:$tok" -o "$tmp.json" \
+     "https://$site/rest/api/2/issue/$key?fields=summary,description,status,issuetype,priority,labels,components,assignee,reporter,parent,issuelinks,subtasks,fixVersions,comment"; then
+  jq -r --arg site "$site" --arg key "$key" '
+    .fields as $f |
+    ([$f.issuelinks[]? | if .outwardIssue then [.type.outward, .outwardIssue] else [.type.inward, .inwardIssue] end
+       | "- \(.[0]) \(.[1].key): \(.[1].fields.summary) [\(.[1].fields.status.name)]"]
+     + [$f.subtasks[]? | "- subtask \(.key): \(.fields.summary) [\(.fields.status.name)]"]) as $links |
+    (($f.comment.comments // [])[-8:]) as $comments |
+    "# \($key): \($f.summary)\n",
+    "- URL: https://\($site)/browse/\($key)",
+    "- Type / Status: \($f.issuetype.name // "-") / \($f.status.name // "-")",
+    (if $f.parent then "- Parent: \($f.parent.key): \($f.parent.fields.summary)" else empty end),
+    (if ($f.description // "" | length) > 0 then "\n## Description\n\n\($f.description)" else empty end),
+    (if ($links | length) > 0 then "\n## Linked issues and subtasks\n\n\($links | join("\n"))" else empty end),
+    (if ($comments | length) > 0 then "\n## Comments (latest \($comments | length))\n\n\($comments | map("**\(.author.displayName), \(.created[0:10])**: \(.body)") | join("\n\n"))" else empty end)
+  ' "$tmp.json" > "$tmp" && [[ -s $tmp ]] && { mv "$tmp" "$file"; echo "$file"; exit 0; }
+fi
+# The token works but Jira has no such issue: no point asking the slower MCP route.
+if [[ -n ${tok:-} ]] && [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -u "$user:$tok" "https://$site/rest/api/2/issue/$key?fields=summary") == 404 ]]; then
+  echo "claude-ticket: $key does not exist in Jira (or you cannot see it)" >&2; exit 1
+fi
+claude -p --model haiku --max-turns 4 \
+  --allowedTools 'mcp__plugin_engineering_atlassian__getJiraIssue' 'mcp__claude_ai_Atlassian_MCP__getJiraIssue' 'mcp__claude_ai_Atlassian_Rovo__getJiraIssue' \
+  -- "Fetch Jira issue $key (cloudId $site) with the getJiraIssue tool, responseContentFormat markdown, fields: summary, description, status, issuetype, priority, labels, components, assignee, reporter, parent, issuelinks, subtasks, fixVersions, comment.
+Output ONLY a markdown document, nothing before or after it, in exactly this shape:
+# $key: <summary>
+- URL: https://$site/browse/$key
+- Type / Status: <type> / <status>
+- Parent: <key: summary>   (leave this line out when there is no parent)
+## Description
+<the description copied verbatim, keep its markdown; do not summarise>
+## Linked issues and subtasks
+<one line each: relation, key, summary, status>
+## Comments (latest 8)
+<the latest 8 comments, oldest first: **author, date**: text verbatim>
+Leave out any section that would be empty.
+If the issue cannot be fetched, output exactly: FETCH FAILED: <reason>" > "$tmp" 2>/dev/null
+if head -1 "$tmp" | grep -q "^# $key"; then
+  sed -n "/^# $key/,\$p" "$tmp" | sed '/deprecated V1 endpoint/,$d' | tr -d '\r' > "$file"
+  echo "$file"
+elif [[ -s $file ]]; then
+  echo "claude-ticket: fetch failed, using the snapshot from $(date -r "$file" '+%Y-%m-%d %H:%M')" >&2; echo "$file"
+else
+  echo "claude-ticket: could not fetch $key: $(head -c 300 "$tmp")" >&2; exit 1
+fi

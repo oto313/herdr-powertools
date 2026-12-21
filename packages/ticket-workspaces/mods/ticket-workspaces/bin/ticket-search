@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# ticket-search            JSON list of suggested Jira tickets, for the ticket dialog: first each group of settings.json
+#                          "tickets.groups" in order (default: one group "Mine", your open tickets), then the tickets
+#                          you viewed lately that are still open, then those that are done. Also saved to
+#                          data/ticket-workspaces/ticket-suggestions.json, so the dialog shows them at once.
+# ticket-search QUERY      tickets matching QUERY: a key (ABC-12) is a key prefix (ABC-12, ABC-123, ABC-1234…, through
+#                          Jira's issue picker), "ABC-" that project's latest tickets, anything else a Jira text search
+#                          (summary, description, comments), prefix-matched. An exact key comes first, then tickets
+#                          in a group.
+# Each item: {key, summary, status, category (new|indeterminate|done), type, mine (bool), group (name or null)}.
+# Prints [] when Jira can't be reached. Site and user from settings.json "jira", token from jira-token.
+#
+# settings.json:
+#   "tickets": {
+#     "groups": [ { "name": "Mine", "jql": "assignee = currentUser() AND statusCategory != Done" },
+#                 { "name": "Voyager", "jql": "labels = L4_team_Voyager AND statusCategory != Done" } ],
+#     "recent": true,        # add recently viewed tickets after the groups (default true)
+#     "perGroup": 25         # at most this many tickets from each group (default 25)
+#   }
+# A group's JQL gets "ORDER BY updated DESC" unless it has its own ORDER BY.
+set -uo pipefail
+. "$(dirname "$0")/platform.sh"
+bin=$(cd "$(dirname "$0")" && pwd -P)
+data=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/ticket-workspaces
+conf=$data/settings.json
+site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null) user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
+[[ -n $site && -n $user ]] || { echo "ticket-search: no jira.site / jira.user in $conf" >&2; echo '[]'; exit 1; }
+tok=$("$bin/jira-token") || { echo '[]'; exit 1; }
+
+groups=$(jq -c '.tickets.groups // [{name: "Mine", jql: "assignee = currentUser() AND statusCategory != Done"}]
+  | map(select(.jql | type == "string" and length > 0) | {name: (.name // .jql), jql})' "$conf" 2>/dev/null) \
+  || groups='[{"name":"Mine","jql":"assignee = currentUser() AND statusCategory != Done"}]'
+recent=$(jq -r 'if .tickets.recent == false then "no" else "yes" end' "$conf" 2>/dev/null || echo yes)
+per=$(jq -r '.tickets.perGroup // 25' "$conf" 2>/dev/null || echo 25)
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ticket-search.XXXXXX") || { echo '[]'; exit 1; }
+trap 'rm -rf "$tmp"' EXIT
+
+# search N JQL MAX: the issues of one JQL into $tmp/N.json ({"issues": []} on any failure, e.g. an unknown key's 400)
+search() {
+  local jql=$2
+  [[ $jql =~ [Oo][Rr][Dd][Ee][Rr][[:space:]]+[Bb][Yy] ]] || jql="$jql ORDER BY updated DESC"
+  curl -sf --max-time 10 -u "$user:$tok" -G "https://$site/rest/api/3/search/jql" \
+    --data-urlencode "jql=$jql" --data-urlencode 'fields=summary,status,issuetype,assignee' \
+    --data-urlencode "maxResults=$3" > "$tmp/$1.json" || echo '{"issues":[]}' > "$tmp/$1.json"
+}
+
+# Every group's JQL runs alongside the main one; files 0..n-1 are the groups, "main" the suggestions or matches.
+n=$(jq length <<<"$groups")
+for ((i = 0; i < n; i++)); do search "$i" "$(jq -r ".[$i].jql" <<<"$groups")" "$per" & done
+
+query=$(printf '%s' "${1:-}" | tr -d '"\\' | awk '{$1=$1; print}')   # no quotes or backslashes inside the JQL string
+upper=$(printf '%s' "$query" | tr a-z A-Z)
+if [[ -z $query ]]; then
+  [[ $recent == yes ]] && search main 'issuekey in issueHistory()' 40 &
+elif [[ $upper =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
+  # A key is also a prefix (HCP-181 → HCP-18144, HCP-18151…): Jira's issue picker matches key prefixes, among the
+  # tickets the person viewed and then the rest of that project. It gives no status, so one search for the keys
+  # it found fills them in. A key moved to another project keeps answering to its old one: dropped.
+  (
+    keys=$(curl -sf --max-time 10 -u "$user:$tok" -G "https://$site/rest/api/3/issue/picker" \
+        --data-urlencode "query=$upper" --data-urlencode "currentJQL=project = \"${upper%%-*}\"" \
+        --data-urlencode 'showSubTasks=true' \
+      | jq -r --arg p "$upper" '[.sections[].issues[].key | select(startswith($p))] | unique | .[0:25] | join(",")') || keys=
+    if [[ -n $keys ]]; then search main "issuekey in ($keys)" 25; else echo '{"issues":[]}' > "$tmp/main.json"; fi
+  ) &
+elif [[ $upper =~ ^[A-Z][A-Z0-9]+-?$ ]] && [[ $upper == *- ]]; then
+  search main "project = \"${upper%-}\"" 20 &    # "HCP-": the project's latest tickets
+else
+  search main "text ~ \"$query*\"" 15 &
+fi
+wait
+[[ -f $tmp/main.json ]] || echo '{"issues":[]}' > "$tmp/main.json"
+
+# Groups first (each ticket in the first group it belongs to), then the rest: open before done. With a query, only
+# the matches are listed, but matches that are in a group come first, in group order.
+list=$(jq -s -c --arg me "$user" --argjson groups "$groups" --arg query "$query" '
+  def item($g): .fields as $f | {key, summary: $f.summary, status: $f.status.name,
+    category: $f.status.statusCategory.key, type: $f.issuetype.name,
+    mine: ((($f.assignee.emailAddress // "") | ascii_downcase) == ($me | ascii_downcase)), group: $g};
+  (.[0:-1] | to_entries | map(.key as $i | .value.issues[] | item($groups[$i].name))
+    | reduce .[] as $t ([]; if any(.[]; .key == $t.key) then . else . + [$t] end)) as $grouped
+  | ($grouped | map({(.key): .group}) | add // {}) as $groupOf
+  | (.[-1].issues | map(item(null)) | map(.group = $groupOf[.key])) as $main
+  | if $query == "" then
+      ($grouped | map(.key)) as $seen
+      | $grouped + ($main | map(select(.key as $k | $seen | index($k) | not))
+                    | map(select(.category != "done")) + map(select(.category == "done")))
+    else
+      ($groups | map(.name)) as $order
+      | $main | to_entries
+      | ($query | ascii_upcase) as $exact
+      | sort_by(.value.group as $g | [(if .value.key == $exact then 0 else 1 end),
+                                       (if $g then ($order | index($g)) else 1e9 end), .key]) | map(.value)
+    end' $(for ((i = 0; i < n; i++)); do echo "$tmp/$i.json"; done) "$tmp/main.json") \
+  || { echo '[]'; exit 0; }
+
+if [[ -z $query ]]; then
+  mkdir -p "$data" && printf '%s\n' "$list" > "$data/ticket-suggestions.json.tmp" \
+    && mv -f "$data/ticket-suggestions.json.tmp" "$data/ticket-suggestions.json"
+fi
+printf '%s\n' "$list"

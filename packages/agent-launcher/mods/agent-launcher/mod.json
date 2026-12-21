@@ -1,0 +1,56 @@
+{
+  "place": "none",
+  "title": "Agent launcher",
+  "palette": [
+    {
+      "title": "New Claude space…",
+      "command": "mod.open",
+      "args": {
+        "name": "agent-launcher"
+      },
+      "words": "claude profile new space agent session"
+    },
+    {
+      "title": "Agent launcher: profiles",
+      "command": "tab.new",
+      "args": {
+        "name": "Profiles",
+        "mod": "agent-launcher",
+        "props": {
+          "view": "profiles"
+        }
+      },
+      "words": "claude profile edit add remove mcp worktree ticket agent"
+    },
+    {
+      "title": "New agent tab with options…",
+      "command": "agent-launcher.launch",
+      "words": "claude agent tab model mcp plugins arguments override"
+    },
+    {
+      "title": "Hand over this chat",
+      "command": "agent-launcher.handover",
+      "words": "handover handoff context new session continue"
+    },
+    {
+      "title": "Herdr chat",
+      "command": "agent-launcher.home",
+      "words": "home herdr chat mod config control space"
+    },
+    {
+      "title": "Bin…",
+      "command": "agent-launcher.bin",
+      "words": "bin trash restore delete paused spaces"
+    },
+    {
+      "title": "Move this space to the bin",
+      "command": "agent-launcher.to-bin",
+      "words": "bin trash pause put away space"
+    }
+  ],
+  "overlay": {
+    "kind": "dialog",
+    "width": 560,
+    "height": 480
+  }
+}

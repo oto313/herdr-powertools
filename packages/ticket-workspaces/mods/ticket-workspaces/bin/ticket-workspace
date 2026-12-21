@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# ticket-workspace <main-checkout> <worktrees-dir> <KEY> <issue-type> <summary>
+#   Creates (or finds) the workspace for Jira ticket KEY, a git worktree of <main-checkout> in
+#   <worktrees-dir>/<KEY>-<slug>, and prints its path. When it is new, also prints a second line:
+#   the repo branch, feature/<KEY>-<slug> (bugfix/… for a Bug), for the --repos step.
+# ticket-workspace --repos <main-checkout> <workspace> <branch>
+#   Gives the workspace a worktree of every repo in its repositories.yaml: on the repo's existing branch for
+#   the ticket (its key in the name) when there is one, moved here from a clean checkout elsewhere; else on
+#   <branch>, new from the freshly fetched default branch. All repos in parallel. Prints progress (also to tmp/repos-setup.log)
+#   and writes tmp/repos-ready when done.
+# ticket-workspace --status <workspace>     what --remove would do: one line per worktree, "clean" or "dirty: …",
+#   and for each branch whether it goes (unused) or stays (own commits, or pushed)
+# ticket-workspace --remove [--force] <workspace>
+#   Removes the repo worktrees and the workspace worktree, then the branches nobody used: no commits beyond the
+#   default branch (origin/HEAD; the workspace's own: its main checkout's branch) and no remote branch.
+#   Refuses (exit 1, removes nothing) when any worktree has uncommitted changes; --force removes them anyway,
+#   and those changes are lost.
+set -uo pipefail
+. "$(dirname "$0")/platform.sh"
+# Paths compared with git's own output (worktree list, rev-parse) must be in its form: C:/… on Windows.
+
+# The ticket summary as a folder-name slug: accents dropped, lowercase, other runs as "-", at most 50 chars
+# cut at a word boundary. Latin letters only; others become "-".
+slugify() {
+  printf '%s\n' "$1" | awk -v table="á a ä a à a â a ã a å a ą a ā a č c ć c ç c ď d đ d é e ě e ë e è e ê e ę e ē e í i ï i ì i î i ī i ľ l ĺ l ł l ň n ń n ñ n ó o ö o ò o ô o õ o ő o ø o ō o ř r ŕ r š s ś s ş s ß ss ť t ţ t ú u ů u ü u ù u û u ű u ū u ý y ÿ y ž z ź z ż z æ ae œ oe Á a Ä a À a Â a Ã a Å a Ą a Ā a Č c Ć c Ç c Ď d Đ d É e Ě e Ë e È e Ê e Ę e Ē e Í i Ï i Ì i Î i Ī i Ľ l Ĺ l Ł l Ň n Ń n Ñ n Ó o Ö o Ò o Ô o Õ o Ő o Ø o Ō o Ř r Ŕ r Š s Ś s Ş s Ť t Ţ t Ú u Ů u Ü u Ù u Û u Ű u Ū u Ý y Ÿ y Ž z Ź z Ż z Æ ae Œ oe" '
+    BEGIN { n = split(table, t, " ") }
+    {
+      s = $0
+      for (i = 1; i < n; i += 2) gsub(t[i], t[i + 1], s)
+      s = tolower(s); gsub(/[^a-z0-9]+/, "-", s); sub(/^-/, "", s); sub(/-$/, "", s)
+      if (length(s) > 50) { s = substr(s, 1, 50); sub(/-[^-]*$/, "", s) }
+      printf "%s", s
+    }'
+}
+
+if [[ ${1:-} == --status || ${1:-} == --remove ]]; then
+  mode=$1 force=0
+  [[ ${2:-} == --force ]] && { force=1; shift; }
+  WT=$(native_path "${2%/}")
+  [[ -e $WT/.git ]] || { echo "$WT is not a worktree"; exit 1; }
+  MAIN=$(dirname "$(git -C "$WT" rev-parse --path-format=absolute --git-common-dir)")
+  [[ $WT == "$MAIN" ]] && { echo "$WT is the main checkout, not a ticket workspace"; exit 1; }
+  dirty=0 unused=()
+  # What happens to <branch> of repo <git dir>, compared with <base>: "unused" or why it stays.
+  fate() { # <git dir> <branch> <base>
+    local n
+    [[ -z $2 ]] && { echo "detached"; return; }
+    git -C "$1" show-ref -q --verify "refs/remotes/origin/$2" && { echo "kept: pushed"; return; }
+    n=$(git -C "$1" rev-list --count "$3..$2" 2>/dev/null) || { echo "kept: no $3 to compare with"; return; }
+    (( n > 0 )) && { echo "kept: $n commit(s)"; return; }
+    echo "unused"
+  }
+  state() { # <dir> <label> <git dir for branches> <base>
+    local changes branch f; changes=$(git -C "$1" status --porcelain --ignore-submodules=none 2>/dev/null | grep -v '^?? tmp/$' | head -50)
+    branch=$(git -C "$1" branch --show-current 2>/dev/null)
+    f=$(fate "$3" "$branch" "$4")
+    [[ $f == unused ]] && unused+=("$3|$branch") && f="unused, deleted on removal"
+    if [[ -n $changes ]]; then dirty=1; echo "dirty  $2: $(wc -l <<<"$changes" | tr -d ' ') changed file(s), e.g. $(head -1 <<<"$changes" | cut -c4-)"
+    else echo "clean  $2 (${branch:-detached}; $f)"; fi
+  }
+  for d in "$WT"/repositories/*/; do
+    d=${d%/}; [[ -f $d/.git ]] || continue
+    src=$MAIN/repositories/${d##*/}
+    state "$d" "repositories/${d##*/}" "$src" "$(git -C "$src" symbolic-ref -q --short refs/remotes/origin/HEAD || echo origin/HEAD)"
+  done
+  state "$WT" "${WT##*/} (workspace)" "$MAIN" "$(git -C "$MAIN" branch --show-current)"
+  [[ $mode == --status ]] && exit $dirty
+  (( dirty && !force )) && { echo; echo "Not removed: commit, stash or discard the changes above first."; exit 1; }
+  echo
+  for d in "$WT"/repositories/*/; do
+    d=${d%/}; [[ -f $d/.git ]] || continue
+    # --force because git refuses to remove worktrees containing submodules; the tree is clean here, unless
+    # this run was forced.
+    git -C "$MAIN/repositories/${d##*/}" worktree remove --force "$d" && echo "removed repositories/${d##*/}"
+  done
+  for src in "$MAIN"/repositories/*/; do git -C "$src" worktree prune; done
+  rm -rf "$WT/tmp"
+  wforce=(); (( force )) && wforce=(--force)
+  git -C "$MAIN" worktree remove ${wforce[@]+"${wforce[@]}"} "$WT" && echo "removed ${WT##*/}" || exit 1
+  for u in "${unused[@]}"; do
+    git -C "${u%%|*}" branch -D -q "${u#*|}" && echo "deleted unused branch ${u#*|} in ${u%%|*}"
+  done
+  exit 0
+fi
+
+# ticket-workspace --branches <workspace> <branch>   markdown lines for the repos not on <branch> (CLAUDE.local.md)
+if [[ ${1:-} == --branches ]]; then
+  for d in "${2%/}"/repositories/*/; do
+    d=${d%/}; [[ -e $d/.git ]] || continue
+    b=$(git -C "$d" branch --show-current 2>/dev/null)
+    [[ $b == "$3" ]] && continue
+    if [[ -n $b ]]; then echo "- \`${d##*/}\`: \`$b\`"
+    else echo "- \`${d##*/}\`: detached at $(git -C "$d" log -1 --format=%h 2>/dev/null) (its ticket branch is checked out elsewhere with uncommitted changes)"; fi
+  done
+  exit 0
+fi
+
+if [[ ${1:-} == --repos ]]; then
+  MAIN=$(native_path "$2") WT=$(native_path "$3") branch=$4
+  KEY=$(grep -oE '[A-Za-z][A-Za-z0-9]*-[0-9]+' <<<"${WT##*/}" | head -1)
+  SRC=$MAIN/repositories
+  export GIT_SSH_COMMAND="ssh -o ConnectTimeout=10 -o BatchMode=yes"
+
+# Puts <section> (its text in $SECTION) into a CLAUDE.local.md right after its "Branch: " line, between
+# <!-- branches --> markers, replacing an earlier copy.
+put_branches() {
+  awk '
+    skip { if ($0 == "<!-- /branches -->") skip = 0; next }
+    $0 == "<!-- branches -->" { skip = 1; blank = 0; next }
+    blank { print ""; blank = 0 }
+    $0 == "" { blank = 1; next }
+    { print }
+    !done && /^Branch: / { printf "\n<!-- branches -->\n%s<!-- /branches -->\n", ENVIRON["SECTION"]; done = 1 }
+    END { if (blank) print "" }
+  ' "$1" > "$1.tmp" && mv "$1.tmp" "$1"
+}
+
+# "<name> <url>" per repo of a repositories.yaml shaped as: repositories: / <name>: / url: <url>.
+repo_urls() {
+  awk '
+    { sub(/[ \t]+#.*$/, ""); sub(/[ \t]+$/, "") }
+    /^[^ \t#]/ { inside = ($0 == "repositories:"); next }
+    !inside || !NF || /^[ \t]*#/ { next }
+    match($0, /^[ \t]*/) && RLENGTH <= 2 && /:$/ { name = $0; sub(/^[ \t]+/, "", name); sub(/:$/, "", name); next }
+    /^[ \t]+url:[ \t]*/ && name != "" { url = $0; sub(/^[ \t]+url:[ \t]*/, "", url); gsub(/^["\x27]|["\x27]$/, "", url); print name, url; name = "" }
+  ' "$1"
+}
+
+one_repo() {
+    local repo=$1 url=$2 src=$SRC/$1 dest=$WT/repositories/$1 start path
+    [[ -e $dest/.git ]] && { echo "  $repo: already there"; return 0; }
+    [[ -d $src ]] || git clone -q "$url" "$src" || { echo "  $repo: clone failed"; return 1; }
+    git -C "$src" fetch -q origin --prune 2>/dev/null || echo "  $repo: fetch failed, using local refs"
+    start=$(git -C "$src" symbolic-ref -q --short refs/remotes/origin/HEAD ||
+            { git -C "$src" remote set-head origin --auto >/dev/null 2>&1 && git -C "$src" symbolic-ref --short refs/remotes/origin/HEAD; })
+    # The ticket's own branch when the repo already has one (local first, newest), else a new $branch.
+    local target existing holder
+    existing=$(git -C "$src" for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads |
+               grep -iF -- "$KEY" | grep -ivE -- "$KEY[0-9]" | head -1)
+    [[ -z $existing ]] && existing=$(git -C "$src" for-each-ref --sort=-committerdate --format='%(refname:lstrip=3)' refs/remotes/origin |
+               grep -iF -- "$KEY" | grep -ivE -- "$KEY[0-9]" | grep -v '^HEAD$' | head -1)
+    target=${existing:-$branch}
+    # A branch is checked out in one place only: move it here when that checkout is clean.
+    holder=$(git -C "$src" worktree list --porcelain | awk -v b="branch refs/heads/$target" '/^worktree /{w=substr($0,10)} $0==b{print w; exit}')
+    if [[ -n $holder ]]; then
+      if [[ -n $(git -C "$holder" status --porcelain 2>/dev/null) ]]; then
+        echo "  $repo: $target has uncommitted changes in $holder: left there, detached here at its tip"
+        git -C "$src" worktree add -q --detach "$dest" "$target"
+        holder=done
+      elif [[ $holder == "$src" ]]; then
+        local def=${start#origin/}
+        git -C "$src" switch -q "$def" 2>/dev/null && echo "  $repo: main clone switched from $target back to $def"
+      else
+        git -C "$src" worktree remove "$holder" && echo "  $repo: removed the old worktree $holder"
+      fi
+    fi
+    if [[ $holder == done ]]; then :
+    elif [[ -n $existing ]]; then
+      git -C "$src" worktree add -q "$dest" "$target" 2>/dev/null ||
+        { echo "  $repo: $target is checked out elsewhere, detached at it"; git -C "$src" worktree add -q --detach "$dest" "$target"; }
+      echo "  $repo: existing branch $target"
+    elif git -C "$src" show-ref -q --verify "refs/heads/$branch"; then
+      git -C "$src" worktree add -q "$dest" "$branch" 2>/dev/null ||
+        { echo "  $repo: $branch is checked out elsewhere, detached at $start"; git -C "$src" worktree add -q --detach "$dest" "$start"; }
+    else
+      git -C "$src" worktree add -q --no-track -b "$branch" "$dest" "$start"
+    fi
+    if [[ -f $dest/.gitmodules ]]; then
+      git -C "$dest" config -f .gitmodules --get-regexp '\.path$' | while read -r _ path; do
+        if [[ -e $src/$path/.git ]]; then git -C "$dest" submodule update -q --init --reference "$src/$path" -- "$path"
+        else git -C "$dest" submodule update -q --init -- "$path"; fi
+      done
+    fi
+    echo "  $repo: $(git -C "$dest" log -1 --format='%h %cs %s' 2>/dev/null | cut -c1-70)"
+  }
+  mkdir -p "$WT/repositories" "$WT/tmp"
+  {
+    echo "Repos for ${WT##*/} on $branch"
+    SECONDS=0
+    while read -r repo url; do one_repo "$repo" "$url" & done < <(
+      repo_urls "$WT/repositories.yaml")
+    wait
+    date '+%F %T' > "$WT/tmp/repos-ready"
+    # CLAUDE.local.md (written by the launcher) gets the repos that are on another branch than $branch.
+    if [[ -f $WT/CLAUDE.local.md && ! -L $WT/CLAUDE.local.md ]]; then
+      others=$("$0" --branches "$WT" "$branch")
+      if [[ -n $others ]]; then
+        SECTION="These repos are on their own branch for this ticket, use it there:
+$others
+" put_branches "$WT/CLAUDE.local.md"
+      fi
+    fi
+    echo "all repos ready (${SECONDS}s)"
+  } 2>&1 | tee "$WT/tmp/repos-setup.log"
+  # Keep the pane open when a repo failed, so the error stays readable.
+  if grep -qE ': (clone failed|fatal|error)|^fatal:|^error:' "$WT/tmp/repos-setup.log"; then
+    read -rp "Some repos failed (see above). Press Enter to close. "
+  fi
+  exit 0
+fi
+
+MAIN=$(native_path "$1") BASE=$(native_path "$2") KEY=$3 TYPE=$4 SUMMARY=$5
+existing=$(ls -d "$BASE/$KEY" "$BASE/$KEY"-* 2>/dev/null | head -1)
+[[ -n $existing ]] && { echo "$existing"; exit 0; }
+
+slug=$(slugify "$SUMMARY")
+name=$KEY${slug:+-$slug}
+kind=feature; [[ $TYPE == Bug ]] && kind=bugfix
+WT=$BASE/$name
+mkdir -p "$BASE"
+if git -C "$MAIN" show-ref -q --verify "refs/heads/$name"; then
+  git -C "$MAIN" worktree add -q "$WT" "$name" >&2 || exit 1
+else
+  git -C "$MAIN" worktree add -q -b "$name" "$WT" >&2 || exit 1
+fi
+mkdir -p "$WT/tmp"
+echo "$WT"
+echo "$kind/$name"

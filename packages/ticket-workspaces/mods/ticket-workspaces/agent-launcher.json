@@ -1,0 +1,5 @@
+{
+  "asks": {
+    "askTicket": { "props": { "role": "ticket-key" }, "width": 560, "height": 520 }
+  }
+}

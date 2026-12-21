@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# Start claude with the profile for the current Herdr space.
+# Profile: a new space says it in its name ("dev", or "dev <word>" when an extension asked for more, such as a
+# ticket key). From then on it comes from the `claude.profile` label the terminals in the space carry; the name is
+# read only where no label says it.
+# Profiles: <folder>/<name>/ (AGENTS.md, settings.json, skills/, herdr.json) in the folders settings "profileDirs"
+# names (~/.config/herdr-app/data/agent-launcher/settings.json), else <workspace>/profiles. See ../AGENTS.md.
+# Extensions (EXTENSIONS.md): each mod with an executable bin/agent-launcher-hook is run as `… prepare` before
+# claude starts; it may move the session to another folder and add to its system prompt.
+bin=$(cd "$(dirname "$0")" && pwd -P)
+. "$bin/platform.sh"
+say() { printf '\033[90m%s\033[0m\n' "$*"; }
+fail() { printf '\033[31m%s\033[0m\n' "$*"; }
+home_native=$(native_path "$HOME")
+tilde() { case $1 in "$HOME"*) printf '~%s' "${1#"$HOME"}" ;; "$home_native"*) printf '~%s' "${1#"$home_native"}" ;; *) printf '%s' "$1" ;; esac; }
+# A path from the settings or herdr.json: "~" expanded, in the native form (C:/… on Windows).
+expand() { local p=${1/#\~/$HOME}; native_path "$p"; }
+is_absolute() { [[ $1 == /* || $1 == \~* || $1 =~ ^[A-Za-z]:[\\/] ]]; }
+conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/agent-launcher/settings.json
+workspace=$(expand "$(jq -r '.workspace // empty' "$conf" 2>/dev/null)")
+# Where profiles live: settings "profileDirs" (folders of profile folders, in order), else <workspace>/profiles.
+# A folder's workspace (its mcp.json, the default start folder) is the folder above it when it is called
+# "profiles", else the folder itself. The first folder that has a name wins.
+profile_dirs() {
+  local d
+  if jq -e '.profileDirs | type == "array" and length > 0' "$conf" >/dev/null 2>&1; then
+    jq -r '.profileDirs[] | strings' "$conf" | while IFS= read -r d; do expand "$d"; echo; done | sed '/^$/d'
+  elif [[ -n $workspace ]]; then printf '%s\n' "$workspace/profiles"; fi
+}
+source_workspace() { [[ ${1##*/} == profiles ]] && printf '%s' "${1%/*}" || printf '%s' "$1"; }
+# The folder of profile $1, or nothing.
+profile_path() {
+  local d
+  [[ -n $1 && $1 != */* ]] || return 1
+  while IFS= read -r d; do [[ -d $d/$1 ]] && { printf '%s' "$d/$1"; return 0; }; done < <(profile_dirs)
+  return 1
+}
+is_profile() { profile_path "$1" >/dev/null; }
+me=${HC_TERMINAL_ID:-}
+full="" sid="" name="" note="" arg=""
+# Overrides of the profile's defaults, from the "New agent tab" dialog (cmd+shift+T); not passed on to claude.
+#   --space-mcp a,b          the MCP servers to load, by name from <workspace>/mcp.json and the profile's mcp.json
+#   --space-strict-mcp on|off  only those servers (on), or also the user's, project's and claude.ai ones (off)
+#   --space-plugins x,y      the installed Claude plugins to turn on (name@marketplace); the others are turned off
+#   --space-skills on|off    the profile's skills/
+#   --profile NAME           start this profile whatever the space is called (Herdr's + menu, the dialog's ⇧↵)
+#   --home                   the home space's chat (home.js): labels this terminal agent-launcher.home and gives Claude
+#                            Herdr's AGENTS.md from the folder it starts in (Herdr's own: it explains mods, layouts, keys)
+#   --space-deny a,b         tool rules that replace the mcp__* ones of the profile's permissions.deny: servers and
+#                            claude.ai connectors that stay off (mcp__claude_ai_Miro, mcp__estate-atlas)
+home=false profile_arg="" ov_mcp="" ov_mcp_set=false ov_strict="" ov_plugins="" ov_plugins_set=false ov_skills="" ov_deny="" ov_deny_set=false rest=()
+while (( $# )); do
+  case $1 in
+    --space-mcp) ov_mcp=${2:-} ov_mcp_set=true; shift 2 || shift ;;
+    --space-strict-mcp) ov_strict=${2:-}; shift 2 || shift ;;
+    --space-plugins) ov_plugins=${2:-} ov_plugins_set=true; shift 2 || shift ;;
+    --space-skills) ov_skills=${2:-}; shift 2 || shift ;;
+    --space-deny) ov_deny=${2:-} ov_deny_set=true; shift 2 || shift ;;
+    --home) home=true; shift ;;
+    --profile) profile_arg=${2:-}; shift 2 || shift ;;
+    *) rest+=("$1"); shift ;;
+  esac
+done
+set -- ${rest[@]+"${rest[@]}"}
+if [[ -n $me ]]; then
+  sid=$(hc get "$me" --json 2>/dev/null | jq -r '.labels["herdr.space"] // empty')
+  [[ -n $sid ]] && full=$(herdr-app ls 2>/dev/null | jq -r --arg id "$sid" '.spaces[] | select(.id==$id) | .name')
+fi
+read -ra words <<<"$(printf '%s' "$full" | tr A-Z a-z | sed -e 's/·/ /g' -e 's#[/:]# #g')"
+first=${words[0]:-}
+# fresh: the space still has the name it was created with, "<profile>" or "<profile> <word>" (the word is for an
+# extension: a ticket key). Extensions get it as AL_ARG and may rename the space.
+fresh=false
+if is_profile "$first" && [[ $full =~ ^[[:space:]]*[^[:space:]]+([[:space:]]+([^[:space:]]+))?[[:space:]]*$ ]]; then
+  fresh=true name=$first arg=${BASH_REMATCH[2]}
+elif [[ -n $sid ]]; then
+  # What this terminal (when recovered) or the others in this space were started with. This goes before the
+  # name: a renamed space's name may start with anything.
+  for t in $(hc ls --json --label "herdr.space=$sid" 2>/dev/null | jq -r '.terminals[]?.address'); do
+    name=$(hc get "$t" --json 2>/dev/null | jq -r '.labels["claude.profile"] // empty')
+    [[ -n $name ]] && break
+  done
+fi
+# No label yet: a profile's own space ("dev"), or a hand-named one ("dev spike").
+[[ -z $name ]] && is_profile "$first" && name=$first
+# Asked for by name (--profile): that one, in whatever space this is.
+if [[ -n $profile_arg ]]; then
+  if is_profile "$profile_arg"; then name=$profile_arg fresh=false arg=""; else fail "no profile \"$profile_arg\" in the profile folders"; fi
+fi
+[[ -n $me && -n $name ]] && hc label "$me" "claude.profile=$name" >/dev/null 2>&1
+
+args=()
+# The profile's folder, and its workspace from here on (its mcp.json, the default start folder).
+pdir=""; [[ -n $name ]] && pdir=$(profile_path "$name")
+[[ -n $pdir ]] && workspace=$(source_workspace "${pdir%/*}")
+# The profile's Herdr options: <profile folder>/herdr.json.
+hj=$pdir/herdr.json
+opt() { [[ -n $name && -f $hj ]] && jq -r "$1" "$hj" 2>/dev/null; }
+folder=$(opt '.folder // empty'); folder=$(expand "${folder:-$workspace}")
+
+# Extensions (EXTENSIONS.md): `agent-launcher-hook prepare`, in mod order. What they print on stdout is JSON:
+# { "cwd": a folder to start the session in, "note": text for the system prompt }; their progress goes to stderr,
+# which shows here. A hook that fails is reported and skipped.
+apphome=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+for hook in "$apphome"/mods/*/bin/agent-launcher-hook; do
+  [[ -f $hook && $hook != "$bin/agent-launcher-hook" ]] || continue
+  out=$(AL_TERMINAL=$me AL_SPACE_ID=$sid AL_SPACE_NAME=$full AL_PROFILE=$name AL_PROFILE_DIR=$pdir \
+    AL_FOLDER=$folder AL_WORKSPACE=$workspace AL_FRESH=$fresh AL_ARG=$arg AL_SETTINGS=$conf \
+    bash "$hook" prepare) || { fail "extension $(basename "$(dirname "$(dirname "$hook")")") failed"; continue; }
+  [[ -z $out ]] && continue
+  cwd=$(jq -r '.cwd // empty' <<<"$out" 2>/dev/null)
+  [[ -n $cwd && -d $cwd ]] && cd "$cwd"
+  more=$(jq -r '.note // empty' <<<"$out" 2>/dev/null)
+  [[ -n $more ]] && note+="${note:+
+}$more"
+done
+if $home; then
+  [[ -n $me ]] && hc label "$me" agent-launcher.home=1 >/dev/null 2>&1
+  note+="${note:+
+}This is the Herdr home chat: the person changes and steers Herdr from here (mods, layouts, keys, settings, spaces). Herdr's guide is $(native_path "$PWD")/AGENTS.md, given below; follow it, and use herdr-app (status, check, shot, do) to look and act."
+  [[ -f $PWD/AGENTS.md ]] && args+=(--append-system-prompt-file "$PWD/AGENTS.md")
+fi
+[[ -n $note ]] && args+=(--append-system-prompt "$note")
+# The workspace's profile gives the instructions, settings, skills and MCP servers: the ones herdr.json "mcp" names
+# from <workspace>/mcp.json, plus the profile's own mcp.json. With "strictMcp": true those servers are the only ones,
+# else they come on top of the usual set. The --space-* options above override each of these.
+ws=$pdir
+# Files the overrides generated for earlier sessions (each read once, at its start).
+find "${bin%/*}/.cache/mcp" "${bin%/*}/.cache/settings" -name 'launch-*' -mtime +1 -delete 2>/dev/null
+pmcp=""; [[ -n $ws && -f $ws/mcp.json ]] && pmcp=$ws/mcp.json
+wmcp=""; [[ -n $workspace && -f $workspace/mcp.json ]] && wmcp=$workspace/mcp.json
+want=()
+if $ov_mcp_set; then
+  IFS=, read -ra want <<<"$ov_mcp"
+else
+  [[ $(opt '.mcp | type') == array ]] && while IFS= read -r m; do want+=("$m"); done < <(opt '.mcp[]')
+  [[ -n $pmcp ]] && while IFS= read -r m; do want+=("$m"); done < <(jq -r '.mcpServers // {} | keys[]' "$pmcp" 2>/dev/null)
+fi
+strict=$ov_strict
+[[ -z $strict ]] && { [[ $(opt '.strictMcp // false') == true ]] && strict=on || strict=off; }
+if (( ${#want[@]} )) || [[ $strict == on ]]; then
+  key=${name:-none}; $ov_mcp_set && key=launch-$$
+  gen=${bin%/*}/.cache/mcp/$key.json; mkdir -p "${gen%/*}"
+  if jq -n --slurpfile w "${wmcp:-/dev/null}" --slurpfile p "${pmcp:-/dev/null}" \
+      '(($w[0].mcpServers // {}) + ($p[0].mcpServers // {})) as $all
+       | {mcpServers: ($ARGS.positional | map(select(. != "" and $all[.] != null)) | map({key: ., value: $all[.]}) | from_entries)}' \
+      --args -- ${want[@]+"${want[@]}"} > "$gen" 2>/dev/null; then
+    missing=$(jq -rn --slurpfile g "$gen" '$ARGS.positional[] | select(. != "" and $g[0].mcpServers[.] == null)' --args -- ${want[@]+"${want[@]}"} | tr '\n' ' ')
+    [[ -n $missing ]] && fail "MCP servers not found: $missing"
+    [[ $strict == on ]] && args+=(--strict-mcp-config)
+    args+=(--mcp-config "$gen")
+  else
+    fail "could not read MCP servers from $(tilde "${wmcp:-$workspace}")"
+  fi
+fi
+# A workspace whose profile.sh already applied a profile (CLAUDE.local.md, .claude/) brings its own.
+[[ -L $PWD/CLAUDE.local.md ]] && ws=""
+sfile=""; [[ -n $ws && -f $ws/settings.json ]] && sfile=$ws/settings.json
+if $ov_plugins_set || $ov_deny_set; then
+  # The profile's settings with enabledPlugins set for every installed plugin (and any named one), and/or the mcp__*
+  # deny rules replaced.
+  inst=$HOME/.claude/plugins/installed_plugins.json; [[ -f $inst ]] || inst=/dev/null
+  gs=${bin%/*}/.cache/settings/launch-$$.json; mkdir -p "${gs%/*}"
+  jq -n --slurpfile s "${sfile:-/dev/null}" --slurpfile i "$inst" \
+      --arg on "$ov_plugins" --argjson pl "$ov_plugins_set" --arg deny "$ov_deny" --argjson dn "$ov_deny_set" \
+    '($on | split(",") | map(select(. != ""))) as $on | ($deny | split(",") | map(select(. != ""))) as $deny
+     | ($s[0] // {}) as $base | $base
+     | if $pl then .enabledPlugins = (($base.enabledPlugins // {}) + ((((($i[0].plugins // {}) | keys) + $on) | unique)
+         | map({key: ., value: (. as $k | $on | index($k) != null)}) | from_entries)) else . end
+     | if $dn then .permissions.deny = ((($base.permissions.deny // []) | map(select(startswith("mcp__") | not))) + $deny) else . end' \
+    > "$gs" 2>/dev/null && sfile=$gs
+fi
+[[ -n $sfile ]] && args+=(--settings "$sfile")
+if [[ -n $ws ]]; then
+  [[ -f $ws/AGENTS.md ]] && args+=(--append-system-prompt-file "$ws/AGENTS.md")
+  if [[ -d $ws/skills && $ov_skills != off ]]; then
+    # Skills load from a plugin: a small generated one whose skills/ points at the workspace's.
+    wp=${bin%/*}/.cache/plugins/$name; mkdir -p "$wp/.claude-plugin"
+    [[ -f $wp/.claude-plugin/plugin.json ]] || printf '%s\n' "{ \"name\": \"$name-workspace\", \"description\": \"Skills from $ws\" }" > "$wp/.claude-plugin/plugin.json"
+    if $on_windows; then
+      # Symlinks need Developer Mode on Windows (Git's ln -s copies instead): a directory junction needs no rights.
+      # rm -rf on a junction removes the link only.
+      [[ -L $wp/skills && $(native_path "$(readlink "$wp/skills")") == "$(native_path "$ws/skills")" ]] ||
+        { rm -rf "$wp/skills"; MSYS_NO_PATHCONV=1 cmd /c mklink /J "$(cygpath -w "$wp/skills")" "$(cygpath -w "$ws/skills")" >/dev/null; }
+    else
+      [[ $(readlink "$wp/skills") == "$ws/skills" ]] || { rm -rf "$wp/skills"; ln -s "$ws/skills" "$wp/skills"; }
+    fi
+    args+=(--plugin-dir "$wp")
+  fi
+fi
+# herdr.json "chrome": Claude in Chrome on (true) or off (false) for the profile's sessions, unless the arguments say.
+chrome=$(opt 'if .chrome == true then "--chrome" elif .chrome == false then "--no-chrome" else empty end')
+if [[ -n $chrome ]]; then
+  for a in "$@"; do [[ $a == --chrome || $a == --no-chrome ]] && chrome=""; done
+  [[ -n $chrome ]] && args+=("$chrome")
+fi
+[[ -n $name ]] && say "claude profile: $name${ws:+ (+ $(tilde "$ws"))}"
+{ $ov_mcp_set || [[ -n $ov_strict ]] || $ov_plugins_set || [[ -n $ov_skills ]] || $ov_deny_set; } && \
+  say "overrides: mcp=${want[*]:-none} strict=$strict$($ov_plugins_set && printf ' plugins=%s' "${ov_plugins:-none}")${ov_skills:+ skills=$ov_skills}$($ov_deny_set && printf ' off=%s' "${ov_deny:-none}")"
+# Session: resume the one this terminal last ran when it was lost to a crash, reboot or core restart
+# (its claude.session label survived, see the ~/.zshrc block), else start a new one with a known id.
+session=""
+[[ -n $me ]] && session=$(hc get "$me" --json 2>/dev/null | jq -r '.labels["claude.session"] // empty')
+asked_resume=false asked_continue=false pass=()
+for a in "$@"; do
+  case $a in
+    --resume) asked_resume=true; pass+=("$a") ;;
+    --continue) asked_continue=true ;;
+    # The menu's "Custom…" space: the sidebar lists the spaces with this label under "Custom".
+    --custom) [[ -n $me ]] && hc label "$me" claude.custom=1 >/dev/null 2>&1 ;;
+    *) pass+=("$a") ;;
+  esac
+done
+set -- ${pass[@]+"${pass[@]}"}
+# --continue (a closed ticket space reopened): this folder's newest session, the one claude --continue picks.
+if [[ -z $session ]] && $asked_continue; then
+  # Claude names a folder's project after its path as the OS writes it (C:\Users\… → C--Users-…).
+  proj=$PWD; $on_windows && proj=$(cygpath -w "$PWD")
+  newest=$(ls -t ~/.claude/projects/"$(printf '%s' "$proj" | sed 's/[^A-Za-z0-9]/-/g')"/*.jsonl 2>/dev/null | head -1)
+  [[ -n $newest ]] && session=$(basename "$newest" .jsonl)
+fi
+if [[ -n $session ]] && ls ~/.claude/projects/*/"$session".jsonl >/dev/null 2>&1 && ! $asked_resume; then
+  say "resuming session $session"
+  args+=(--resume "$session")
+else
+  # Git for Windows' bash has neither uuidgen nor /proc's uuid: a version 4 UUID from /dev/urandom then.
+  session=$( { uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null ||
+    { h=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') &&
+      printf '%s-%s-4%s-%x%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:13:3}" $(( 0x${h:16:1} & 3 | 8 )) "${h:17:3}" "${h:20:12}"; }; } |
+    tr -d '\r' | tr A-Z a-z)
+  args+=(--session-id "$session")
+fi
+[[ -n $me ]] && hc label "$me" "claude.session=$session" >/dev/null 2>&1
+export CLAUDE_SPACE_RUNNING=1
+claude "${args[@]}" "$@"
+rc=$?
+# Left on purpose (exit, Ctrl+D, /exit): nothing to resume. A kill skips this, so the label stays.
+[[ -n $me ]] && hc label "$me" claude.session= >/dev/null 2>&1
+# The space's last terminal: exiting would close its tab and with it the space. Leave a shell here instead,
+# so the space stays (cmd+T starts the next session); close the space itself to remove it. Not on Windows:
+# Herdr runs a tab's program inside PowerShell (-NoExit), whose prompt stays when the launcher ends.
+if [[ -n $me ]] && ! $on_windows; then
+  last=$(herdr-app ls 2>/dev/null | jq -r --arg t "$me" \
+    '.spaces[] | select(any(.tabs[].terminals[]; .terminal == $t)) | [.tabs[].terminals[]] | length == 1')
+  if [[ $last == true ]]; then
+    say "last session of this space: it stays open with a shell"
+    exec "${SHELL:-bash}"
+  fi
+fi
+exit $rc
