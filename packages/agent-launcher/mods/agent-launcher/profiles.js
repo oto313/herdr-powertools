@@ -12,9 +12,9 @@
 //   strictMcp   only the servers named in "mcp" (and the profile's own mcp.json), not the person's others
 //   mcp         server names from <workspace>/mcp.json
 //   folder      where the space starts (default: the workspace)
-import { appHome, exec, readTextFile, writeTextFile } from "herdr";
+import { appHome, exec, readTextFile, writeTextFile, home } from "herdr";
 import * as fs from "fs/promises";
-import { settings, path, json, scriptArgv } from "./lib.js";
+import { settings, path, json, scriptArgv, shellArgv } from "./lib.js";
 
 export const NAME = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 // Our entries in programs.json all start with this; nothing else there is touched.
@@ -85,9 +85,12 @@ export async function saveHerdr(dir, changes) {
   await writeTextFile(file, JSON.stringify(doc, null, 2) + "\n", before ?? null);
 }
 
-const run = async (cmd, args) => {
-  const r = await exec(cmd, args).catch((e) => ({ code: 1, stderr: String(e) }));
-  if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || `${cmd} failed`);
+// File operations through a shell: sh on macOS and Linux, Git for Windows' bash on Windows (whose own PATH has no
+// mkdir, cp, mv or rm). `script` gets `args` as $1, $2, …
+const run = async (script, args) => {
+  const [cmd, ...pre] = await shellArgv(script);
+  const r = await exec(cmd, [...pre, "agent-launcher", ...args]).catch((e) => ({ code: 1, stderr: String(e) }));
+  if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || `${script.split(" ")[0]} failed`);
 };
 
 // A new profile in folder `root`: its folder with herdr.json and a starter AGENTS.md, or a copy of `from`.
@@ -95,11 +98,11 @@ export async function create(name, root, from = null) {
   if (!root) throw new Error("No profile folder: add one under Profile folders");
   if (!NAME.test(name)) throw new Error("Use lowercase letters, digits, - . _ (a folder name)");
   if ((await list()).some((p) => p.name === name)) throw new Error(`${name} already exists`);
-  await run("mkdir", ["-p", root]);
+  await run('mkdir -p "$1"', [root]);
   const dir = `${root}/${name}`;
   if (await fs.exists(dir).catch(() => false)) throw new Error(`${name} already exists`);
-  if (from) return run("cp", ["-R", from, dir]);
-  await run("mkdir", ["-p", dir]);
+  if (from) return run('cp -R "$1" "$2"', [from, dir]);
+  await run('mkdir -p "$1"', [dir]);
   await writeTextFile(`${dir}/herdr.json`, JSON.stringify({ askTicket: false, worktree: false, strictMcp: false, chrome: false }, null, 2) + "\n", null);
   await writeTextFile(`${dir}/AGENTS.md`, `# ${name}\n\nInstructions for Claude in spaces started from the ${name} profile.\n`, null);
 }
@@ -109,16 +112,16 @@ export async function rename(dir, name) {
   const to = `${dir.slice(0, dir.lastIndexOf("/"))}/${name}`;
   if (to === dir) return dir;
   if (await fs.exists(to).catch(() => false)) throw new Error(`${name} already exists`);
-  await run("mv", [dir, to]);
+  await run('mv "$1" "$2"', [dir, to]);
   return to;
 }
 
 // The folder goes to the Trash where there is one (macOS), else is deleted. It is in the workspace's git checkout,
 // so a committed profile can also come back from git.
 export async function remove(dir) {
-  const trash = `${(await exec("sh", ["-c", "printf %s \"$HOME\""])).stdout}/.Trash`;
-  if (await fs.exists(trash).catch(() => false)) return run("mv", [dir, `${trash}/${dir.split("/").pop()}-${Date.now()}`]);
-  return run("rm", ["-rf", dir]);
+  const trash = `${path(home())}/.Trash`;
+  if (await fs.exists(trash).catch(() => false)) return run('mv "$1" "$2"', [dir, `${trash}/${dir.split("/").pop()}-${Date.now()}`]);
+  return run('rm -rf "$1"', [dir]);
 }
 
 // Herdr's + menu: one programs.json entry per profile, "Claude · <name>", starting claude-space --profile <name>.

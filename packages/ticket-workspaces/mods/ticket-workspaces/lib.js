@@ -109,8 +109,16 @@ export async function promptLine(address, name) {
 export const openUrl = (url) => url && (isWindows() ? exec("rundll32", ["url.dll,FileProtocolHandler", url])
   : exec(isLinux() ? "xdg-open" : "open", [url])).catch(() => null);
 
-export function copyText(text) {
-  if (isWindows()) return exec("powershell", ["-NoProfile", "-Command", `Set-Clipboard -Value '${text.replace(/'/g, "''")}'`]).catch(() => null);
+export async function copyText(text) {
+  // Windows: the text goes through a file, not PowerShell's command line, whose quoting mangles " and newlines.
+  if (isWindows()) {
+    const dir = `${appHome()}/data/ticket-workspaces/tmp`, file = `${dir}/clip-${Date.now()}.txt`;
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(file, text);
+      return await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", `Get-Content -Raw -Encoding UTF8 -LiteralPath '${file.replace(/'/g, "''")}' | Set-Clipboard`]).catch(() => null);
+    } finally { await fs.unlink(file).catch(() => null); }
+  }
   const to = isLinux() ? "{ wl-copy 2>/dev/null || xclip -selection clipboard; }" : "pbcopy";
   return exec("sh", ["-c", `printf %s "$1" | ${to}`, "_", text]).catch(() => null);
 }
@@ -122,7 +130,14 @@ export function openFolder(dir) {
 }
 
 // VS Code: macOS by its app name; elsewhere its `code` launcher (on Windows a .cmd, so through cmd).
-export function openInVsCode(target) {
-  if (isWindows()) return exec("cmd", ["/c", "code", target.replace(/\//g, "\\")]).catch(() => null);
+export async function openInVsCode(target) {
+  // Windows: code is a .cmd launcher; started by its full path (from `where`) rather than through `cmd /c`, which
+  // would read &, ^ and % in the path as its own.
+  if (isWindows()) {
+    const where = await exec("where", ["code"]).catch(() => null);
+    const launcher = (where?.stdout ?? "").split(/\r?\n/).map((l) => l.trim()).find((l) => /\.cmd$/i.test(l));
+    const win = target.replace(/\//g, "\\");
+    return (launcher ? exec(launcher, [win]) : exec("cmd", ["/c", "code", win])).catch(() => null);
+  }
   return exec(isLinux() ? "code" : "open", isLinux() ? [target] : ["-a", "Visual Studio Code", target]).catch(() => null);
 }

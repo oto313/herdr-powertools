@@ -101,7 +101,7 @@ export class Service {
         return;
       }
       // What the hooks need to know, read before the space is gone.
-      const { info, all } = snapshot(space);
+      const { info, all } = await snapshot(space);
       // Close the space first, so nothing is still writing in the folders being removed.
       run("space.close", { id, confirmed: true });
       restore(id);

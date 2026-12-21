@@ -14,7 +14,7 @@ const ago = (at) => {
   return s < 60 ? "just now" : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
 };
 const find = (node, id) => node?.id === id ? node : (node?.children ?? []).reduce((hit, c) => hit ?? find(c, id), null);
-const REFRESH_ICON = "mods/git-graph/icons/refresh.svg";
+const REFRESH_ICON = "mods/ticket-workspaces/icons/refresh.svg";
 const showPanel = () => { run("layout.select", { stack: "panel-body", child: "ticket" }); run("layout.show", { id: "panel" }); };
 
 export class TicketPanel {
@@ -103,7 +103,7 @@ export class TicketPanel {
             copy(key); this.copied = true; cx.notify();
             cx.spawn(async (cx) => { await cx.sleep(1200); this.copied = false; cx.notify(); });
           })
-          .child(svg(this.copied ? "mods/workspace-chrome/check.svg" : "mods/git-graph/icons/copy.svg").size(12)))
+          .child(svg(this.copied ? "mods/workspace-chrome/check.svg" : "mods/ticket-workspaces/icons/copy.svg").size(12)))
         .when(Boolean(c?.type), (el) => el.child(div().child(c.type)))
         .when(Boolean(c?.priority), (el) => el.child(div().child(`· ${c.priority}`)))
         .child(div().flex_1())

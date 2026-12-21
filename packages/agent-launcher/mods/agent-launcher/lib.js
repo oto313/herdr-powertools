@@ -61,9 +61,3 @@ if (-not $hit) { exit 1 }`;
 // rundll32 hands the URL to the default browser without cmd re-reading its & and ? characters.
 export const openUrl = (url) => url && (isWindows() ? exec("rundll32", ["url.dll,FileProtocolHandler", url])
   : exec(isLinux() ? "xdg-open" : "open", [url])).catch(() => null);
-
-export function copyText(text) {
-  if (isWindows()) return exec("powershell", ["-NoProfile", "-Command", `Set-Clipboard -Value '${text.replace(/'/g, "''")}'`]).catch(() => null);
-  const to = isLinux() ? "{ wl-copy 2>/dev/null || xclip -selection clipboard; }" : "pbcopy";
-  return exec("sh", ["-c", `printf %s "$1" | ${to}`, "_", text]).catch(() => null);
-}

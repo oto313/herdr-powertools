@@ -7,6 +7,7 @@
 //                              `describe SPACE SPACES` and `remove SPACE SPACES [--force]` when a space is deleted
 import { appHome, spaces, panes, terminals, exec } from "herdr";
 import * as fs from "fs/promises";
+import { mkdir, writeFile, unlink } from "fs/promises";
 import { isWindows, json, bashPath } from "./lib.js";
 
 const SELF = "agent-launcher";
@@ -49,8 +50,22 @@ export async function hookArgv(hook, ...args) {
 }
 
 // What deleting a space also removes, from every extension: [{ mod, hook, lines, dirty }], only those with something.
+// The spaces' JSON goes to hooks in files (@<path>): every space's details on a command line can outgrow Windows'
+// 32 767 characters, and JSON quoting through it is fragile.
+async function asFile(text) {
+  const dir = `${appHome()}/data/agent-launcher/tmp`, file = `${dir}/space-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}.json`;
+  await mkdir(dir, { recursive: true });
+  await writeFile(file, text);
+  return file;
+}
+const drop = (...files) => Promise.all(files.map((f) => unlink(f).catch(() => null)));
+
 export async function describe(space) {
-  const info = JSON.stringify(spaceInfo(space)), all = JSON.stringify(allInfo());
+  const info = await asFile(JSON.stringify(spaceInfo(space))), all = await asFile(JSON.stringify(allInfo()));
+  try { return await describeWith(info, all); } finally { await drop(info, all); }
+}
+async function describeWith(infoFile, allFile) {
+  const info = `@${infoFile}`, all = `@${allFile}`;
   const out = [];
   for (const e of (await extensions()).filter((e) => e.hook)) {
     const [cmd, ...args] = await hookArgv(e.hook, "describe", info, all);
@@ -73,4 +88,13 @@ export async function removeAll(found, info, all, force) {
   }
   return results;
 }
-export const snapshot = (space) => ({ info: JSON.stringify(spaceInfo(space)), all: JSON.stringify(allInfo()) });
+// For a removal after the space is closed: its details, kept in files (@<path>) until the removal has run (the bin's
+// tab reads them when it starts; old ones are cleared with the next snapshot).
+export async function snapshot(space) {
+  const dir = `${appHome()}/data/agent-launcher/tmp`;
+  for (const f of await fs.readdir(dir).catch(() => [])) {
+    const at = parseInt(f.slice(6, 14), 36);
+    if (f.startsWith("space-") && Date.now() - at > 86400000) await unlink(`${dir}/${f}`).catch(() => null);
+  }
+  return { info: `@${await asFile(JSON.stringify(spaceInfo(space)))}`, all: `@${await asFile(JSON.stringify(allInfo()))}` };
+}

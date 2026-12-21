@@ -14,7 +14,8 @@
 set -uo pipefail
 bin=$(cd "$(dirname "$0")" && pwd -P)
 . "$bin/platform.sh"
-apphome=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
+# Herdr's home: this script is <home>/mods/ticket-workspaces/bin/agent-launcher-hook.
+apphome=${HERDR_APP_HOME:-$(cd "$bin/../../.." && pwd -P)}
 launcher_conf=${AL_SETTINGS:-$apphome/data/agent-launcher/settings.json}
 say() { printf '\033[90m%s\033[0m\n' "$*" >&2; }
 fail() { printf '\033[31m%s\033[0m\n' "$*" >&2; }
@@ -86,6 +87,9 @@ own_workspace() {
   printf '%s' "$ws"
 }
 
+# A space argument may be @<file> (agent-launcher passes them in files: a Windows command line is short).
+arg() { if [[ ${1:-} == @* ]]; then cat "${1#@}"; else printf '%s' "${1:-}"; fi; }
+[[ ${1:-} == describe || ${1:-} == remove ]] && { s2=$(arg "${2:-}"); s3=$(arg "${3:-}"); set -- "$1" "$s2" "$s3" "${@:4}"; }
 case ${1:-} in
   describe)
     ws=$(own_workspace "$2" "$3"); [[ -n $ws ]] || exit 0

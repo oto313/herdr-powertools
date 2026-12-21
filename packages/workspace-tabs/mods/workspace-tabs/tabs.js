@@ -1,5 +1,5 @@
 // The tab bar (role "tabs"): Herdr's shipped tabs mod, plus what ties it to the other views of this mod and to
-// the git-graph and herdr-bots mods. Settings "tabs" turns the extras off one by one, or all with
+// the Git panel (Power Tools' git-panel) and herdr-bots mods. Settings "tabs" turns the extras off one by one, or all with
 // "enabled": false, which leaves a bar that behaves like Herdr's own.
 //
 // Extras:
@@ -31,7 +31,7 @@ async function has(mod) {
   return installed[mod];
 }
 
-const EXTRA_PANELS = { graph: ["Git", "mods/git-graph/icons/graph.svg"], bots: ["Bots", "mods/herdr-bots/bot.svg"], ticket: ["Ticket", "mods/workspace-chrome/file-text.svg"] };
+const EXTRA_PANELS = { graph: ["Git", "mods/workspace-chrome/git-branch.svg"], bots: ["Bots", "mods/herdr-bots/bot.svg"], ticket: ["Ticket", "mods/workspace-chrome/file-text.svg"] };
 const DEFAULTS = { enabled: true, repoButton: true, panels: Object.keys(EXTRA_PANELS) };
 
 function find(node, id) {

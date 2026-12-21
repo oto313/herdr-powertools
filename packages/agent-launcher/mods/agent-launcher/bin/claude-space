@@ -16,7 +16,9 @@ tilde() { case $1 in "$HOME"*) printf '~%s' "${1#"$HOME"}" ;; "$home_native"*) p
 # A path from the settings or herdr.json: "~" expanded, in the native form (C:/… on Windows).
 expand() { local p=${1/#\~/$HOME}; native_path "$p"; }
 is_absolute() { [[ $1 == /* || $1 == \~* || $1 =~ ^[A-Za-z]:[\\/] ]]; }
-conf=${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/agent-launcher/settings.json
+# Herdr's home: this script is <home>/mods/agent-launcher/bin/claude-space (wherever Herdr keeps it, Windows too).
+apphome=${HERDR_APP_HOME:-$(cd "$bin/../../.." && pwd -P)}
+conf=$apphome/data/agent-launcher/settings.json
 workspace=$(expand "$(jq -r '.workspace // empty' "$conf" 2>/dev/null)")
 # Where profiles live: settings "profileDirs" (folders of profile folders, in order), else <workspace>/profiles.
 # A folder's workspace (its mcp.json, the default start folder) is the folder above it when it is called
@@ -101,7 +103,6 @@ folder=$(opt '.folder // empty'); folder=$(expand "${folder:-$workspace}")
 # Extensions (EXTENSIONS.md): `agent-launcher-hook prepare`, in mod order. What they print on stdout is JSON:
 # { "cwd": a folder to start the session in, "note": text for the system prompt }; their progress goes to stderr,
 # which shows here. A hook that fails is reported and skipped.
-apphome=${HERDR_APP_HOME:-$HOME/.config/herdr-app}
 for hook in "$apphome"/mods/*/bin/agent-launcher-hook; do
   [[ -f $hook && $hook != "$bin/agent-launcher-hook" ]] || continue
   out=$(AL_TERMINAL=$me AL_SPACE_ID=$sid AL_SPACE_NAME=$full AL_PROFILE=$name AL_PROFILE_DIR=$pdir \
