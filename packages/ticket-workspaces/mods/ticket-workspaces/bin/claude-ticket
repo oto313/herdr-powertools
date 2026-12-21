@@ -4,6 +4,8 @@
 # Fetches with the Jira REST API (site and user from ~/.config/herdr-app/data/ticket-workspaces/settings.json "jira", token from jira-token); if that
 # fails, through Claude's Atlassian MCP; if both fail, the last snapshot is used.
 set -uo pipefail
+# The Jira login goes to curl on a pipe (-K), not its command line, where other processes could read the token.
+auth() { printf 'user = "%s:%s"\n' "$user" "$tok"; }
 . "$(dirname "$0")/platform.sh"
 bin=$(cd "$(dirname "$0")" && pwd -P)
 key=$(printf '%s' "${1:-}" | tr a-z A-Z)
@@ -14,7 +16,7 @@ conf=${HERDR_APP_HOME:-$(cd "$(dirname "$0")/../../.." && pwd -P)}/data/ticket-w
 site=$(jq -r '.jira.site // empty' "$conf" 2>/dev/null) user=$(jq -r '.jira.user // empty' "$conf" 2>/dev/null)
 [[ -n $site ]] || { echo "claude-ticket: no jira.site in $conf" >&2; exit 1; }
 if tok=$("$bin/jira-token" 2>/dev/null) &&
-   curl -sf --max-time 10 -u "$user:$tok" -o "$tmp.json" \
+   curl -sf --max-time 10 -K <(auth) -o "$tmp.json" \
      "https://$site/rest/api/2/issue/$key?fields=summary,description,status,issuetype,priority,labels,components,assignee,reporter,parent,issuelinks,subtasks,fixVersions,comment"; then
   jq -r --arg site "$site" --arg key "$key" '
     .fields as $f |
@@ -32,7 +34,7 @@ if tok=$("$bin/jira-token" 2>/dev/null) &&
   ' "$tmp.json" > "$tmp" && [[ -s $tmp ]] && { mv "$tmp" "$file"; echo "$file"; exit 0; }
 fi
 # The token works but Jira has no such issue: no point asking the slower MCP route.
-if [[ -n ${tok:-} ]] && [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -u "$user:$tok" "https://$site/rest/api/2/issue/$key?fields=summary") == 404 ]]; then
+if [[ -n ${tok:-} ]] && [[ $(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -K <(auth) "https://$site/rest/api/2/issue/$key?fields=summary") == 404 ]]; then
   echo "claude-ticket: $key does not exist in Jira (or you cannot see it)" >&2; exit 1
 fi
 claude -p --model haiku --max-turns 4 \

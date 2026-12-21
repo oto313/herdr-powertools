@@ -74,7 +74,7 @@ space_workspace() {
       [[ -n $d && $cwd == "$d/"* ]] || continue
       local rest=${cwd#"$d/"}; printf '%s' "$d/${rest%%/*}"; return
     done <<<"$dirs"
-  done < <(jq -r '.cwds[]?' <<<"$js")
+  done < <(jq -r '.cwds[]? | gsub("\\\\"; "/")' <<<"$js")
 }
 
 # The ticket workspace only this space uses: one another space is in too stays.

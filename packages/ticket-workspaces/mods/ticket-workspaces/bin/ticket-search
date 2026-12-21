@@ -19,6 +19,8 @@
 #   }
 # A group's JQL gets "ORDER BY updated DESC" unless it has its own ORDER BY.
 set -uo pipefail
+# The Jira login goes to curl on a pipe (-K), not its command line, where other processes could read the token.
+auth() { printf 'user = "%s:%s"\n' "$user" "$tok"; }
 . "$(dirname "$0")/platform.sh"
 bin=$(cd "$(dirname "$0")" && pwd -P)
 data=${HERDR_APP_HOME:-$(cd "$(dirname "$0")/../../.." && pwd -P)}/data/ticket-workspaces
@@ -40,7 +42,7 @@ trap 'rm -rf "$tmp"' EXIT
 search() {
   local jql=$2
   [[ $jql =~ [Oo][Rr][Dd][Ee][Rr][[:space:]]+[Bb][Yy] ]] || jql="$jql ORDER BY updated DESC"
-  curl -sf --max-time 10 -u "$user:$tok" -G "https://$site/rest/api/3/search/jql" \
+  curl -sf --max-time 10 -K <(auth) -G "https://$site/rest/api/3/search/jql" \
     --data-urlencode "jql=$jql" --data-urlencode 'fields=summary,status,issuetype,assignee' \
     --data-urlencode "maxResults=$3" > "$tmp/$1.json" || echo '{"issues":[]}' > "$tmp/$1.json"
 }
@@ -58,7 +60,7 @@ elif [[ $upper =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
   # tickets the person viewed and then the rest of that project. It gives no status, so one search for the keys
   # it found fills them in. A key moved to another project keeps answering to its old one: dropped.
   (
-    keys=$(curl -sf --max-time 10 -u "$user:$tok" -G "https://$site/rest/api/3/issue/picker" \
+    keys=$(curl -sf --max-time 10 -K <(auth) -G "https://$site/rest/api/3/issue/picker" \
         --data-urlencode "query=$upper" --data-urlencode "currentJQL=project = \"${upper%%-*}\"" \
         --data-urlencode 'showSubTasks=true' \
       | jq -r --arg p "$upper" '[.sections[].issues[].key | select(startswith($p))] | unique | .[0:25] | join(",")') || keys=

@@ -62,8 +62,9 @@ function label(tab, lead) {
 // The nearest folder at or above `dir` holding a repositories.yaml (this mod's workspace), or null.
 async function workspaceOf(dir, seen) {
   // Mods may only read inside home: stop there (fs.exists throws outside it).
-  const top = home().replace(/\/$/, "");
-  for (let d = dir.replace(/^~(?=\/|$)/, top).replace(/\/$/, ""); d.startsWith(top + "/"); d = d.slice(0, d.lastIndexOf("/"))) {
+  // Windows hands out C:\… paths: compared with / between the parts.
+  const top = home().replace(/\\/g, "/").replace(/\/$/, "");
+  for (let d = dir.replace(/\\/g, "/").replace(/^~(?=\/|$)/, top).replace(/\/$/, ""); d.startsWith(top + "/"); d = d.slice(0, d.lastIndexOf("/"))) {
     if (!(d in seen)) { try { seen[d] = await fs.exists(`${d}/repositories.yaml`); } catch { seen[d] = false; } }
     if (seen[d]) return d;
   }
